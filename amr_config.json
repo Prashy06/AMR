@@ -1,0 +1,12 @@
+{
+  "front_offset_deg": 180.0,
+  "udp": {
+    "pi_ip": "172.31.98.51",
+    "cmd_port": 5005,
+    "telemetry_port": 5006,
+    "http_port": 8080,
+    "cmd_hz": 20,
+    "cmd_hold_ms": 300,
+    "telemetry_timeout_ms": 500
+  }
+}

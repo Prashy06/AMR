@@ -1,0 +1,14 @@
+[Unit]
+Description=AMR motor controller (Flask + UDP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rpi
+WorkingDirectory=/home/rpi/amr/raspberry_pi
+ExecStart=/home/rpi/amr/raspberry_pi/run_motor_controller.sh
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

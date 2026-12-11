@@ -1,0 +1,28 @@
+{
+  "network": {
+    "udp_bind_ip": "0.0.0.0",
+    "cmd_port": 5005,
+    "telemetry_port": 5006,
+    "http_host": "0.0.0.0",
+    "http_port": 8080,
+    "jetson_ip": "172.31.98.89",
+    "allowed_sources": ["172.31.98.89"]
+  },
+  "pins": { "ena": 12, "in1": 5, "in2": 19, "enb": 13, "in3": 16, "in4": 26 },
+  "pwm": {
+    "frequency_hz": 1000,
+    "deadband": 0.02,
+    "min_duty": 0.25,
+    "max_duty": 0.85,
+    "invert_left": false,
+    "invert_right": false
+  },
+  "kinematics": { "max_linear_mps": 0.5, "max_angular_rps": 2.0 },
+  "safety": {
+    "cmd_timeout_ms": 250,
+    "warn_scale": 0.3,
+    "control_hz": 50,
+    "telemetry_hz": 10,
+    "max_duty_step": 0.08
+  }
+}
