@@ -15,6 +15,8 @@ The Jetson Orin Nano (`172.31.98.89`) runs perception, sensor fusion (`fusion_ma
   - `GET / PATCH /api/config` — Read / live-tune `pwm.min_duty`, `pwm.max_duty`, `safety.warn_scale`, `kinematics.*` (runtime only)
   - `POST /api/cmd` — Bench testing only (same JSON as UDP, with Jetson bridge stopped)
 
+<img width="647" height="1024" alt="download (3)" src="https://github.com/user-attachments/assets/c1ca89d2-a356-467c-8595-f1f6915ed1b2" />
+
 ### Pi Safety State Machine
 
 ```
