@@ -6,6 +6,8 @@ import sys
 import time
 import json
 import select
+import signal
+import socket
 import subprocess
 import termios
 import threading
@@ -22,7 +24,7 @@ from PyQt5.QtWidgets import (
     QGridLayout, QFrame, QSizePolicy, QSlider, QSpinBox, QPushButton, QSpacerItem
 )
 from PyQt5.QtGui import QImage, QPixmap, QFont, QColor
-from PyQt5.QtCore import QCoreApplication, QThread, pyqtSignal, Qt, QTimer
+from PyQt5.QtCore import QCoreApplication, QSocketNotifier, QThread, pyqtSignal, Qt, QTimer
 
 import rclpy
 from rclpy.node import Node
@@ -63,6 +65,16 @@ def _load_depth_colormap():
     return None
 
 DEPTH_CMAP = _load_depth_colormap()
+
+
+def _init_ros():
+    """Initialize rclpy without stealing SIGINT/SIGTERM from Python/Qt."""
+    if rclpy.ok():
+        return
+    if hasattr(rclpy, "SignalHandlerOptions"):
+        rclpy.init(signal_handler_options=rclpy.SignalHandlerOptions.NO)
+    else:
+        rclpy.init()
 
 
 def _rviz_rainbow_colors(gl_pts):
@@ -177,7 +189,7 @@ class LidarFusionWorker(QThread):
         self.ensure_ld08_running()
         
         if not rclpy.ok():
-            rclpy.init()
+            _init_ros()
             
         self.node = rclpy.create_node('dashboard_fusion_worker')
         
@@ -242,7 +254,7 @@ class LidarFusionWorker(QThread):
 # (Decoupled from GUI, same pattern as LidarFusionWorker)
 # ==============================================================================
 class DepthCloudWorker(QThread):
-    def __init__(self, render=True, collect_points=True):
+    def __init__(self, render=True, collect_points=False):
         super().__init__()
         self.running = True
         self.render = render
@@ -258,8 +270,6 @@ class DepthCloudWorker(QThread):
         self.latest_colors = None
         self._depth_seq = 0
         self._cloud_seq = 0
-        self._last_valid_pc2_t = 0.0
-        self.depth_cloud_pub = None
 
     def get_latest(self):
         with self._lock:
@@ -296,64 +306,17 @@ class DepthCloudWorker(QThread):
         h, w, ch = rgb.shape
         qimg = QImage(rgb.data, w, h, ch * w, QImage.Format_RGB888).copy()
 
-        fallback_pts = None
-        if self.collect_points and (time.monotonic() - self._last_valid_pc2_t > 2.0):
-            # Fallback projection when /camera_info K matrix is zeros (avoids inf point cloud)
-            stride = 6
-            d_sub = depth[::stride, ::stride]
-            mask = (d_sub > 0.2) & (d_sub < 15.0) & np.isfinite(d_sub)
-            if np.any(mask):
-                vs, us = np.nonzero(mask)
-                z_vals = d_sub[vs, us]
-                fx = fy = float(max(w, h)) * 0.85
-                cx, cy = w * 0.5, h * 0.5
-                x_vals = (us * stride - cx) * z_vals / fx
-                y_vals = (vs * stride - cy) * z_vals / fy
-                fallback_pts = np.column_stack([x_vals, z_vals, -y_vals]).astype(np.float32)
-
         with self._lock:
             self.latest_depth_pixmap = qimg
             self.latest_depth_min = d_min
             self.latest_depth_max = d_max
             self._depth_seq += 1
-            if fallback_pts is not None:
-                self.latest_points = fallback_pts
-                self.latest_colors = _rviz_rainbow_colors(fallback_pts)
-                self._cloud_seq += 1
-        if fallback_pts is not None:
-            _publish_ros_cloud(self.depth_cloud_pub, self.node, fallback_pts)
-
-    def _on_points(self, msg):
-        if not self.collect_points:
-            return
-        pts = pc2.read_points_numpy(msg, field_names=("x", "y", "z"), skip_nans=True)
-        if pts.size == 0:
-            return
-        # Filter inf/NaN (e.g. when /camera_info K is uncalibrated zeros) so OpenGL stays valid
-        finite_mask = np.isfinite(pts).all(axis=1) & (np.abs(pts) < 50.0).all(axis=1)
-        pts = pts[finite_mask]
-        if pts.shape[0] == 0:
-            return
-        if pts.shape[0] > 40000:
-            idx = np.random.choice(pts.shape[0], 40000, replace=False)
-            pts = pts[idx]
-
-        gl_pts = np.column_stack([pts[:, 0], pts[:, 2], -pts[:, 1]]).astype(np.float32)
-        colors = _rviz_rainbow_colors(gl_pts)
-
-        self._last_valid_pc2_t = time.monotonic()
-        with self._lock:
-            self.latest_points = gl_pts
-            self.latest_colors = colors
-            self._cloud_seq += 1
-        _publish_ros_cloud(self.depth_cloud_pub, self.node, gl_pts)
 
     def run(self):
         if not rclpy.ok():
-            rclpy.init()
+            _init_ros()
 
         self.node = rclpy.create_node('dashboard_depth_worker')
-        self.depth_cloud_pub = self.node.create_publisher(PointCloud2, '/amr/depth_cloud', 1)
 
         qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
@@ -363,8 +326,7 @@ class DepthCloudWorker(QThread):
         )
 
         self.node.create_subscription(RosImage, DEPTH_TOPIC, self._on_depth, qos)
-        self.node.create_subscription(PointCloud2, POINTCLOUD_TOPIC, self._on_points, 1)
-        print(f"[DepthCloudWorker] Subscribed to {DEPTH_TOPIC} and {POINTCLOUD_TOPIC}", flush=True)
+        print(f"[DepthCloudWorker] Subscribed to {DEPTH_TOPIC}", flush=True)
 
         
         executor = rclpy.executors.SingleThreadedExecutor()
@@ -417,7 +379,7 @@ class CameraYoloWorker(QThread):
         detector = TensorRTYOLO(self.engine_path, conf_thresh=0.35, nms_thresh=0.45)
         
         if not rclpy.ok():
-            rclpy.init()
+            _init_ros()
         node = rclpy.create_node('dashboard_camera_worker')
         cv_bridge = CvBridge()
 
@@ -533,6 +495,60 @@ def _safety_to_motion(safety):
     return lin, ang, safety_state
 
 
+_MANUAL_VECTORS = {
+    "UP": (0.25, 0.0),
+    "DOWN": (-0.15, 0.0),
+    "LEFT": (0.0, 0.6),
+    "RIGHT": (0.0, -0.6),
+    "w": (0.25, 0.0),
+    "s": (-0.15, 0.0),
+    "a": (0.0, 0.6),
+    "d": (0.0, -0.6),
+}
+
+
+def _read_tty_token(fd):
+    """Read one key or ANSI arrow key ('UP'/'DOWN'/'LEFT'/'RIGHT') from tty fd."""
+    ch = os.read(fd, 1).decode(errors="ignore")
+    if ch == "\x1b" and select.select([fd], [], [], 0.005)[0]:
+        nxt = os.read(fd, 1).decode(errors="ignore")
+        if nxt == "[" and select.select([fd], [], [], 0.005)[0]:
+            code = os.read(fd, 1).decode(errors="ignore")
+            return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT"}.get(code, "")
+    return ch
+
+
+def _interpret_control_token(tok, current_mode):
+    """Map a key token to (action, payload).
+
+    A=AUTO, M=MANUAL, S=E-STOP, R=RESET, Space/I=IDLE, Arrows/wasd=move in MANUAL.
+    In MANUAL, lowercase w/a/s/d drive the robot; Shift+A / Shift+S (or e) stay AUTO/ESTOP.
+    """
+    if not tok:
+        return None, None
+    if tok in ("q", "Q"):
+        return "quit", None
+    if tok in ("1", "A"):
+        return "mode", "AUTO"
+    if tok in ("2", "m", "M"):
+        return "mode", "MANUAL"
+    if tok in ("3", " ", "i", "I"):
+        return "mode", "IDLE"
+    if tok in ("S", "e", "E"):
+        return "estop", None
+    if tok in ("r", "R"):
+        return "reset_estop", None
+    if current_mode == "MANUAL":
+        if tok in _MANUAL_VECTORS:
+            return "move", _MANUAL_VECTORS[tok]
+    else:
+        if tok == "a":
+            return "mode", "AUTO"
+        if tok == "s":
+            return "estop", None
+    return None, None
+
+
 # ==============================================================================
 # Main Dashboard Application with Live AMR Front Heading Calibration & VSLAM
 # ==============================================================================
@@ -571,7 +587,7 @@ class DashboardApp(QMainWindow):
         # Start Background Workers
         self.lidar_worker = LidarFusionWorker(self.fusion_mapper)
         self.camera_worker = CameraYoloWorker(render=True)
-        self.depth_worker = DepthCloudWorker(render=True, collect_points=not self.lite_mode)
+        self.depth_worker = DepthCloudWorker(render=True, collect_points=False)
 
         self.lidar_worker.start()
         self.camera_worker.start()
@@ -581,6 +597,21 @@ class DashboardApp(QMainWindow):
         self.ui_timer = QTimer(self)
         self.ui_timer.timeout.connect(self.tick_gui)
         self.ui_timer.start(125 if self.lite_mode else 33)
+
+        # Also listen to SSH terminal keys while GUI is running
+        self._tty_fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+        self._old_tty = None
+        self._tty_notifier = None
+        if self._tty_fd is not None:
+            try:
+                self._old_tty = termios.tcgetattr(self._tty_fd)
+                tty.setcbreak(self._tty_fd)
+                self._tty_notifier = QSocketNotifier(self._tty_fd, QSocketNotifier.Read, self)
+                self._tty_notifier.activated.connect(self._on_tty_input)
+                print("[SSH Keys] A=AUTO | M=MANUAL | S=E-STOP | R=RESET | Space=IDLE | Arrows/wasd=Move(MANUAL) (Shift+A/S inside MANUAL)", flush=True)
+            except Exception:
+                self._tty_fd = None
+                self._old_tty = None
 
     def load_amr_config(self):
         if os.path.exists(CONFIG_FILE):
@@ -738,12 +769,12 @@ class DashboardApp(QMainWindow):
 
         main_split.addWidget(cam_frame, 1)
 
-        # Panel 3: LiDAR Mapping & Live 3D Point Cloud (lightweight text view in SSH lite mode)
+        # Panel 3: RViz-style LiDAR Mapping Only (lightweight text view in SSH lite mode)
         map_frame = QFrame()
         map_layout = QVBoxLayout(map_frame)
         map_layout.setContentsMargins(8, 8, 8, 8)
 
-        map_title = QLabel("LIDAR MAPPING & 3D TELEMETRY (LITE)" if self.lite_mode else "LIDAR MAPPING & 3D POINT CLOUD")
+        map_title = QLabel("RVIZ LIDAR TELEMETRY (LITE)" if self.lite_mode else "RVIZ LIDAR MAPPING (/scan)")
         map_title.setFont(QFont("Monospace", 9, QFont.Bold))
         map_layout.addWidget(map_title)
 
@@ -761,20 +792,27 @@ class DashboardApp(QMainWindow):
             self.gl_view = gl.GLViewWidget()
             self.gl_view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
             self.gl_view.setMinimumHeight(300)
-            self.gl_view.setCameraPosition(distance=6.0, elevation=25, azimuth=-90)
-            self.gl_view.opts['center'] = pg.Vector(0, 1.2, 0)
+            self.gl_view.setCameraPosition(distance=6.0, elevation=50, azimuth=-90)
+            self.gl_view.opts['center'] = pg.Vector(0, 0, 0)
             self.gl_view.setBackgroundColor(pg.mkColor("#0d1117"))
             grid = gl.GLGridItem()
-            grid.setSize(x=20, y=20)
+            grid.setSize(x=12, y=12)
             grid.setSpacing(x=1, y=1)
             grid.setColor((90, 110, 130, 90))
             self.gl_view.addItem(grid)
+            # RViz-style range rings (1m, 2m, 3m, 5m)
+            angles = np.linspace(0.0, 2.0 * np.pi, 73, dtype=np.float32)
+            for radius in (1.0, 2.0, 3.0, 5.0):
+                ring = np.column_stack([
+                    radius * np.cos(angles),
+                    radius * np.sin(angles),
+                    np.zeros_like(angles),
+                ]).astype(np.float32)
+                self.gl_view.addItem(gl.GLLinePlotItem(pos=ring, color=(0.25, 0.35, 0.45, 0.45), width=1.0, antialias=True))
             axes = gl.GLAxisItem()
             axes.setSize(0.5, 0.5, 0.5)
             self.gl_view.addItem(axes)
-            self.scatter = gl.GLScatterPlotItem(pos=np.zeros((1, 3)), size=3.0, pxMode=True)
-            self.gl_view.addItem(self.scatter)
-            self.lidar_scatter = gl.GLScatterPlotItem(pos=np.zeros((1, 3)), size=5.0, color=(1.0, 0.22, 0.18, 1.0), pxMode=True)
+            self.lidar_scatter = gl.GLScatterPlotItem(pos=np.zeros((1, 3)), size=5.5, color=(1.0, 0.25, 0.18, 1.0), pxMode=True)
             self.gl_view.addItem(self.lidar_scatter)
 
             # Add lidar rays
@@ -845,22 +883,23 @@ class DashboardApp(QMainWindow):
 
         mode_row = QHBoxLayout()
         self.mode_buttons = {}
+        mode_labels = {"AUTO": "AUTO [A]", "MANUAL": "MANUAL [M]", "IDLE": "IDLE [Space]"}
         for m in ("AUTO", "MANUAL", "IDLE"):
-            btn = QPushButton(m)
+            btn = QPushButton(mode_labels[m])
             btn.setFocusPolicy(Qt.NoFocus)
             btn.clicked.connect(lambda _=False, mode=m: self.set_drive_mode(mode))
             self.mode_buttons[m] = btn
             mode_row.addWidget(btn)
 
         btn_row = QHBoxLayout()
-        self.estop_btn = QPushButton("E-STOP")
+        self.estop_btn = QPushButton("E-STOP [S]")
         self.estop_btn.setFocusPolicy(Qt.NoFocus)
         self.estop_btn.setStyleSheet(
             "background-color: #c62828; color: #ffffff; font-weight: bold; "
             "padding: 5px 12px; border-radius: 4px;"
         )
         self.estop_btn.clicked.connect(self.on_estop_clicked)
-        self.reset_estop_btn = QPushButton("Reset E-Stop")
+        self.reset_estop_btn = QPushButton("Reset E-Stop [R]")
         self.reset_estop_btn.setFocusPolicy(Qt.NoFocus)
         self.reset_estop_btn.setStyleSheet(
             "background-color: #455a64; color: #ffffff; font-weight: bold; "
@@ -958,25 +997,37 @@ class DashboardApp(QMainWindow):
                     "padding: 4px 8px; border-radius: 4px;"
                 )
 
+    def _dispatch_control_token(self, tok):
+        action, payload = _interpret_control_token(tok, self.drive_mode)
+        if action == "mode":
+            self.set_drive_mode(payload)
+        elif action == "move":
+            self._manual_cmd = (payload[0], payload[1], time.monotonic())
+        elif action == "estop":
+            self.on_estop_clicked()
+        elif action == "reset_estop":
+            self.on_reset_estop_clicked()
+        elif action == "quit":
+            self.close()
+            QApplication.quit()
+        return action is not None
+
+    def _on_tty_input(self):
+        if self._tty_fd is None:
+            return
+        while select.select([self._tty_fd], [], [], 0.0)[0]:
+            self._dispatch_control_token(_read_tty_token(self._tty_fd))
+
     def keyPressEvent(self, event):
         key = event.key()
-        if key == Qt.Key_Space:
-            self._manual_cmd = (0.0, 0.0, 0.0)
-            self.set_drive_mode("IDLE")
-            return
-        manual_map = {
-            Qt.Key_W: (0.25, 0.0),
-            Qt.Key_Up: (0.25, 0.0),
-            Qt.Key_S: (-0.15, 0.0),
-            Qt.Key_Down: (-0.15, 0.0),
-            Qt.Key_A: (0.0, 0.6),
-            Qt.Key_Left: (0.0, 0.6),
-            Qt.Key_D: (0.0, -0.6),
-            Qt.Key_Right: (0.0, -0.6),
-        }
-        if self.drive_mode == "MANUAL" and key in manual_map:
-            lin, ang = manual_map[key]
-            self._manual_cmd = (lin, ang, time.monotonic())
+        arrow = {
+            Qt.Key_Up: "UP",
+            Qt.Key_Down: "DOWN",
+            Qt.Key_Left: "LEFT",
+            Qt.Key_Right: "RIGHT",
+        }.get(key)
+        tok = arrow or (" " if key == Qt.Key_Space else event.text())
+        if self._dispatch_control_token(tok):
             return
         super().keyPressEvent(event)
 
@@ -1044,20 +1095,6 @@ class DashboardApp(QMainWindow):
                     f"(Launch with --full on local monitor for OpenGL 3D view)"
                 )
         else:
-            if points.shape[0] > 0 and cloud_seq != self._last_cloud_seq:
-                self._last_cloud_seq = cloud_seq
-                if colors is None or colors.shape[0] != points.shape[0]:
-                    colors = _rviz_rainbow_colors(points)
-                self.scatter.setData(pos=points, color=colors, size=3.0)
-                if not self._cloud_autofit_done and points.shape[0] > 100:
-                    center = points.mean(axis=0)
-                    spread = float(np.percentile(np.linalg.norm(points - center, axis=1), 90))
-                    if np.isfinite(center).all() and np.isfinite(spread):
-                        spread = max(1.5, min(spread, 6.0))
-                        self.gl_view.setCameraPosition(distance=spread * 2.2)
-                        self.gl_view.opts['center'] = pg.Vector(0.0, max(0.8, min(float(center[1]) * 0.4, 2.5)), 0.0)
-                        self._cloud_autofit_done = True
-
             if fusion_seq != self._last_fusion_seq:
                 self._last_fusion_seq = fusion_seq
                 l_pts = []
@@ -1068,18 +1105,23 @@ class DashboardApp(QMainWindow):
 
                 if l_pts:
                     l_pts_arr = np.array(l_pts, dtype=np.float32)
-                    self.lidar_scatter.setData(pos=l_pts_arr)
+                    l_colors = _rviz_rainbow_colors(l_pts_arr)
+                    self.lidar_scatter.setData(pos=l_pts_arr, color=l_colors, size=5.5)
                     rays = np.zeros((len(l_pts) * 2, 3), dtype=np.float32)
                     rays[1::2] = l_pts_arr
                     ray_colors = np.zeros((len(l_pts) * 2, 4), dtype=np.float32)
-                    ray_colors[0::2] = [1.0, 0.2, 0.2, 0.05]
-                    ray_colors[1::2] = [1.0, 0.1, 0.1, 0.8]
+                    ray_colors[0::2] = [1.0, 0.25, 0.15, 0.06]
+                    ray_colors[1::2] = [1.0, 0.25, 0.15, 0.45]
                     self.lidar_rays.setData(pos=rays, color=ray_colors)
                 else:
                     self.lidar_scatter.setData(pos=np.zeros((1, 3)))
                     self.lidar_rays.setData(pos=np.zeros((2, 3)))
 
-        self.cloud_stats_label.setText(f"depth pts: {points.shape[0]} | lidar pts: {l_pts_count}")
+        s_d = fusion_data['safety']
+        self.cloud_stats_label.setText(
+            f"lidar pts: {l_pts_count} | F={s_d['front']['dist']:.2f}m B={s_d['back']['dist']:.2f}m "
+            f"L={s_d['left']['dist']:.2f}m R={s_d['right']['dist']:.2f}m"
+        )
 
         # Pass front 3D points to camera worker for VSLAM depth back-projection
         self.camera_worker.set_front_3d_data(
@@ -1139,6 +1181,14 @@ class DashboardApp(QMainWindow):
 
     def closeEvent(self, event):
         self.ui_timer.stop()
+        if getattr(self, '_tty_notifier', None) is not None:
+            self._tty_notifier.setEnabled(False)
+        if getattr(self, '_old_tty', None) is not None and self._tty_fd is not None:
+            try:
+                termios.tcsetattr(self._tty_fd, termios.TCSADRAIN, self._old_tty)
+            except Exception:
+                pass
+            self._old_tty = None
         if hasattr(self, 'camera_worker'):
             self.camera_worker.stop()
         if hasattr(self, 'lidar_worker'):
@@ -1189,28 +1239,26 @@ def run_headless():
         tty.setcbreak(sys.stdin.fileno())
 
     print("[Headless] Running Sub-3D Fusion -> UdpBridge (no GUI).")
-    print("[Headless] Keys: [1]=AUTO  [2]=MANUAL  [3]=IDLE  [w/a/s/d]=move(MANUAL)  [e]=ESTOP  [r]=RESET  [q]=QUIT")
+    print("[Headless] Keys: [A]=AUTO  [M]=MANUAL  [S]=E-STOP  [R]=RESET  [Space/I]=IDLE  [Arrows/wasd]=Move(MANUAL)  [Q]=QUIT")
+    print("[Headless] Note: inside MANUAL, use Arrows or Shift+A (AUTO) / Shift+S (E-STOP); lowercase w/a/s/d move.")
     try:
         while True:
             core_app.processEvents()
-            if has_tty and select.select([sys.stdin], [], [], 0.0)[0]:
-                k = sys.stdin.read(1).lower()
-                if k == "q":
-                    break
-                elif k == "1":
-                    drive_mode = "AUTO"
-                elif k == "2":
-                    drive_mode = "MANUAL"
-                elif k == "3" or k == " ":
-                    drive_mode = "IDLE"
-                    manual_cmd = (0.0, 0.0, 0.0)
-                elif k == "e":
+            while has_tty and select.select([sys.stdin], [], [], 0.0)[0]:
+                tok = _read_tty_token(sys.stdin.fileno())
+                action, payload = _interpret_control_token(tok, drive_mode)
+                if action == "quit":
+                    raise KeyboardInterrupt
+                elif action == "mode":
+                    drive_mode = payload
+                    if drive_mode != "MANUAL":
+                        manual_cmd = (0.0, 0.0, 0.0)
+                elif action == "move":
+                    manual_cmd = (payload[0], payload[1], time.monotonic())
+                elif action == "estop":
                     bridge.estop()
-                elif k == "r":
+                elif action == "reset_estop":
                     threading.Thread(target=bridge.reset_estop, daemon=True).start()
-                elif drive_mode == "MANUAL" and k in ("w", "s", "a", "d"):
-                    km = {"w": (0.25, 0.0), "s": (-0.15, 0.0), "a": (0.0, 0.6), "d": (0.0, -0.6)}
-                    manual_cmd = (*km[k], time.monotonic())
 
             _, dets, fps, infer_ms, _ = camera_worker.get_latest_data()
             lidar_worker.set_camera_detections(dets)
@@ -1265,15 +1313,14 @@ def run_headless():
 
 
 if __name__ == '__main__':
-    import signal
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-
     parser = argparse.ArgumentParser(description="Jetson Sub-3D Fusion & RPi Motion Dashboard")
     mode_grp = parser.add_mutually_exclusive_group()
     mode_grp.add_argument("--lite", action="store_true", help="Lightweight GUI (no OpenGL 3D, fast over SSH)")
     mode_grp.add_argument("--full", action="store_true", help="Full OpenGL 3D GUI even over SSH")
     mode_grp.add_argument("--headless", action="store_true", help="No GUI window (terminal mode + UdpBridge)")
     args, qt_args = parser.parse_known_args()
+
+    _init_ros()
 
     if args.headless:
         run_headless()
@@ -1283,5 +1330,43 @@ if __name__ == '__main__':
             print("[DashboardApp] Remote X11 / --lite mode: disabling OpenGL 3D & throttling GUI to 8 Hz for smooth SSH rendering.", flush=True)
         app = QApplication([sys.argv[0]] + qt_args)
         window = DashboardApp(lite_mode=lite)
+
+        # Wake Qt's C++ event loop immediately on Ctrl+C / SIGTERM via socketpair + QSocketNotifier
+        sig_rd, sig_wr = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        sig_rd.setblocking(False)
+        sig_wr.setblocking(False)
+        signal.set_wakeup_fd(sig_wr.fileno())
+        shutting_down = [False]
+
+        def _request_shutdown(*_):
+            if shutting_down[0]:
+                os._exit(130)
+            shutting_down[0] = True
+            print("\n[DashboardApp] Ctrl+C received, shutting down cleanly...", flush=True)
+            window.close()
+            app.quit()
+
+        signal.signal(signal.SIGINT, _request_shutdown)
+        signal.signal(signal.SIGTERM, _request_shutdown)
+
+        sig_notifier = QSocketNotifier(sig_rd.fileno(), QSocketNotifier.Read)
+        def _on_sig_socket():
+            sig_notifier.setEnabled(False)
+            try:
+                sig_rd.recv(64)
+            except OSError:
+                pass
+            _request_shutdown()
+        sig_notifier.activated.connect(_on_sig_socket)
+
+        # Periodic Python wakeup as backup so Python signal handlers always run
+        sig_pump = QTimer()
+        sig_pump.start(150)
+        sig_pump.timeout.connect(lambda: None)
+
         window.show()
-        sys.exit(app.exec_())
+        rc = app.exec_()
+        signal.set_wakeup_fd(-1)
+        sig_rd.close()
+        sig_wr.close()
+        sys.exit(rc)

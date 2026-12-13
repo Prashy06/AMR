@@ -5,10 +5,20 @@
     "telemetry_port": 5006,
     "http_host": "0.0.0.0",
     "http_port": 8080,
-    "jetson_ip": "172.31.98.89",
-    "allowed_sources": ["172.31.98.89"]
+    "jetson_ip": "192.168.29.131",
+    "pi_ip": "192.168.29.8",
+    "allowed_sources": [
+      "192.168.29.131"
+    ]
   },
-  "pins": { "ena": 12, "in1": 5, "in2": 19, "enb": 13, "in3": 16, "in4": 26 },
+  "pins": {
+    "ena": 12,
+    "in1": 5,
+    "in2": 19,
+    "enb": 13,
+    "in3": 16,
+    "in4": 26
+  },
   "pwm": {
     "frequency_hz": 1000,
     "deadband": 0.02,
@@ -17,7 +27,10 @@
     "invert_left": false,
     "invert_right": false
   },
-  "kinematics": { "max_linear_mps": 0.5, "max_angular_rps": 2.0 },
+  "kinematics": {
+    "max_linear_mps": 0.5,
+    "max_angular_rps": 2.0
+  },
   "safety": {
     "cmd_timeout_ms": 250,
     "warn_scale": 0.3,

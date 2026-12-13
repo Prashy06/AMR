@@ -38,17 +38,6 @@ Visualization Manager:
       Style: Points
       Color Transformer: FlatColor
       Color: 255; 90; 40
-    - Class: rviz_default_plugins/PointCloud2
-      Enabled: true
-      Name: Depth Cloud (/amr/depth_cloud)
-      Topic:
-        Value: /amr/depth_cloud
-      Size (Pixels): 3
-      Style: Points
-      Color Transformer: AxisColor
-      Axis: X
-      Use Rainbow: true
-      Autocompute Intensity Bounds: true
   Global Options:
     Background Color: 13; 17; 23
     Fixed Frame: base_scan
