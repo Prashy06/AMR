@@ -19,11 +19,13 @@ export OMP_NUM_THREADS=1
 
 IS_HEADLESS=0
 WITH_RVIZ=0
+NO_PROMPT=0
 PASS_ARGS=()
 for arg in "$@"; do
     case "$arg" in
         --headless) IS_HEADLESS=1; PASS_ARGS+=("$arg") ;;
         --rviz) WITH_RVIZ=1 ;;
+        --no-prompt|-y) NO_PROMPT=1 ;;
         --local)
             if [ -S /tmp/.X11-unix/X1 ]; then export DISPLAY=":1"; else export DISPLAY=":0"; fi
             if [ -f "/run/user/$(id -u)/gdm/Xauthority" ]; then export XAUTHORITY="/run/user/$(id -u)/gdm/Xauthority"; fi
@@ -50,14 +52,61 @@ elif [ -n "${SSH_CONNECTION:-}" ]; then
     echo -e "  -> Mode:    ${YELLOW}SSH detected — auto-selecting --lite GUI (use --headless for CLI only, or --full for OpenGL)${NC}"
 fi
 
-# 1. Read Raspberry Pi target from amr_config.json
-PI_IP="172.31.98.51"
-HTTP_PORT="8080"
-if [ -f "${CONFIG_FILE}" ]; then
-    PI_INFO=$(python3 -c 'import json,sys; u=json.load(open(sys.argv[1])).get("udp",{}); print(u.get("pi_ip","172.31.98.51"), u.get("http_port",8080))' "${CONFIG_FILE}" 2>/dev/null || echo "172.31.98.51 8080")
-    PI_IP="${PI_INFO%% *}"
-    HTTP_PORT="${PI_INFO##* }"
+# 1. Prompt for Jetson IP and Raspberry Pi IP (Enter keeps previously used IP)
+DETECTED_JETSON_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+echo -e "  -> Detected local IP : ${GREEN}${DETECTED_JETSON_IP:-unknown}${NC}"
+
+PI_CONFIG="${WS_DIR}/raspberry_pi/motor_config.json"
+read -r JETSON_IP PI_IP HTTP_PORT <<< "$(python3 -c '
+import json, sys
+jc, rc, det = sys.argv[1], sys.argv[2], sys.argv[3]
+u, n = {}, {}
+try: u = json.load(open(jc)).get("udp", {})
+except Exception: pass
+try: n = json.load(open(rc)).get("network", {})
+except Exception: pass
+print(u.get("jetson_ip") or n.get("jetson_ip") or det or "192.168.29.131", u.get("pi_ip") or n.get("pi_ip") or "192.168.29.8", u.get("http_port", 8080))
+' "${CONFIG_FILE}" "${PI_CONFIG}" "${DETECTED_JETSON_IP}")"
+
+if [ "${NO_PROMPT}" -eq 0 ] && [ -t 0 ]; then
+    while true; do
+        read -r -p "  -> Enter Jetson IP [${JETSON_IP}] (Enter = keep): " IN_JETSON
+        IN_JETSON="${IN_JETSON// /}"
+        [ -z "${IN_JETSON}" ] && break
+        if python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "${IN_JETSON}" 2>/dev/null; then
+            JETSON_IP="${IN_JETSON}"
+            break
+        fi
+        echo -e "  -> ${RED}Invalid IPv4 address '${IN_JETSON}'. Try again.${NC}"
+    done
+    while true; do
+        read -r -p "  -> Enter Raspberry Pi IP [${PI_IP}] (Enter = keep): " IN_PI
+        IN_PI="${IN_PI// /}"
+        [ -z "${IN_PI}" ] && break
+        if python3 -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "${IN_PI}" 2>/dev/null; then
+            PI_IP="${IN_PI}"
+            break
+        fi
+        echo -e "  -> ${RED}Invalid IPv4 address '${IN_PI}'. Try again.${NC}"
+    done
+    python3 -c '
+import json, sys
+jc, rc, j_ip, p_ip = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+try: j = json.load(open(jc))
+except Exception: j = {}
+j.setdefault("udp", {})["jetson_ip"] = j_ip
+j["udp"]["pi_ip"] = p_ip
+with open(jc, "w") as f: json.dump(j, f, indent=2); f.write("\n")
+try:
+    r = json.load(open(rc))
+    r.setdefault("network", {})["jetson_ip"] = j_ip
+    r["network"]["pi_ip"] = p_ip
+    r["network"]["allowed_sources"] = [j_ip]
+    with open(rc, "w") as f: json.dump(r, f, indent=2); f.write("\n")
+except Exception: pass
+' "${CONFIG_FILE}" "${PI_CONFIG}" "${JETSON_IP}" "${PI_IP}"
 fi
+echo -e "  -> Using Jetson=${GREEN}${JETSON_IP}${NC} | Pi=${GREEN}${PI_IP}${NC}"
 
 # 2. Hardware & model checks
 echo -e "\n${BOLD}[1/5] Checking Hardware & TensorRT Engine...${NC}"
