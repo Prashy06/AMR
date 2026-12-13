@@ -12,7 +12,7 @@ Jetson Orin Nano · Raspberry Pi 4 · ROS 2 Humble · TensorRT YOLOv8 · LiDAR L
 [![TensorRT](https://img.shields.io/badge/TensorRT-FP16-orange?logo=nvidia)](https://developer.nvidia.com/tensorrt)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue)](LICENSE)
  
-<img width="1521" height="890" alt="image" src="https://github.com/user-attachments/assets/92aedace-bb3c-410b-bae7-3623af7ce302" />
+<img width="1920" height="1080" alt="vlcsnap-2026-12-13-07h56m53s973" src="https://github.com/user-attachments/assets/7aff843c-7b3c-4b06-9887-c110978b8eac" />
  
 ---
  
